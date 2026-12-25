@@ -1,0 +1,562 @@
+"""Asynchronous ACP v1 client over stdio or an existing JSON-RPC connection."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import os
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import msgspec
+
+from msgflux_acp import __version__
+from msgflux_acp.protocols.acp.errors import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    ACPError,
+    ACPTransportError,
+)
+from msgflux_acp.protocols.acp.transport import JsonRpcConnection
+from msgflux_acp.protocols.acp.types import (
+    ACP_PROTOCOL_VERSION,
+    ClientCapabilities,
+    ContentBlock,
+    Implementation,
+    InitializeRequest,
+    InitializeResponse,
+    PermissionOutcome,
+    PermissionOutcomeKind,
+    PromptResponse,
+    RequestPermissionParams,
+    RequestPermissionResponse,
+    SessionCancelParams,
+    SessionNewRequest,
+    SessionNewResponse,
+    SessionPromptRequest,
+    TextContentBlock,
+)
+
+logger = logging.getLogger("msgflux_acp")
+
+PermissionHandler = Callable[[RequestPermissionParams], Any]
+UpdateHandler = Callable[[str, dict[str, Any]], Any]
+StderrHandler = Callable[[str], Any]
+
+
+class ACPClient:
+    """Async ACP v1 client for one agent subprocess or connection."""
+
+    def __init__(
+        self,
+        command: str | Sequence[str] | None = None,
+        *,
+        args: Sequence[str] | None = None,
+        cwd: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        client_info: Implementation | None = None,
+        client_capabilities: ClientCapabilities | None = None,
+        permission_handler: PermissionHandler | None = None,
+        update_handler: UpdateHandler | None = None,
+        stderr_handler: StderrHandler | None = None,
+        max_line_bytes: int = 4 * 1024 * 1024,
+        connection: JsonRpcConnection | None = None,
+    ) -> None:
+        if connection is None and command is None:
+            raise ValueError("provide `command` or `connection`")
+        if connection is not None and command is not None:
+            raise ValueError("provide either `command` or `connection`, not both")
+        if isinstance(command, str):
+            argv = [command]
+        elif command is not None:
+            argv = list(command)
+        else:
+            argv = []
+        if args:
+            argv.extend(str(item) for item in args)
+        if command is not None and (not argv or not argv[0]):
+            raise ValueError("`command` must be non-empty")
+        if (
+            isinstance(max_line_bytes, bool)
+            or not isinstance(max_line_bytes, int)
+            or max_line_bytes <= 0
+        ):
+            raise ValueError("`max_line_bytes` must be a positive integer")
+        self.command = argv
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self.client_info = client_info or Implementation(
+            name="msgflux-acp",
+            title="msgflux ACP client",
+            version=__version__,
+        )
+        self.client_capabilities = client_capabilities or ClientCapabilities()
+        self.permission_handler = permission_handler
+        self.update_handler = update_handler
+        self.stderr_handler = stderr_handler
+        self.max_line_bytes = max_line_bytes
+        self._external_connection = connection
+        self._connection: JsonRpcConnection | None = None
+        self._process: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[Any] | None = None
+        self._initialized = False
+        self._init_response: InitializeResponse | None = None
+        self._update_handlers: dict[str, list[UpdateHandler]] = {}
+        self._prompt_cancel_events: dict[str, asyncio.Event] = {}
+
+    @classmethod
+    async def connect(
+        cls,
+        command: str | Sequence[str],
+        *,
+        args: Sequence[str] | None = None,
+        cwd: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        client_info: Implementation | None = None,
+        client_capabilities: ClientCapabilities | None = None,
+        permission_handler: PermissionHandler | None = None,
+        update_handler: UpdateHandler | None = None,
+        stderr_handler: StderrHandler | None = None,
+        max_line_bytes: int = 4 * 1024 * 1024,
+    ) -> ACPClient:
+        """Spawn an ACP agent subprocess and complete initialize."""
+        client = cls(
+            command,
+            args=args,
+            cwd=cwd,
+            env=env,
+            client_info=client_info,
+            client_capabilities=client_capabilities,
+            permission_handler=permission_handler,
+            update_handler=update_handler,
+            stderr_handler=stderr_handler,
+            max_line_bytes=max_line_bytes,
+        )
+        try:
+            await client.start()
+            await client.initialize()
+        except BaseException:
+            await client.close()
+            raise
+        return client
+
+    @property
+    def initialized(self) -> bool:
+        return self._initialized
+
+    @property
+    def initialize_response(self) -> InitializeResponse | None:
+        return self._init_response
+
+    @property
+    def agent_info(self) -> Implementation | None:
+        return None if self._init_response is None else self._init_response.agent_info
+
+    async def start(self) -> None:
+        """Start the subprocess or attach to an injected connection."""
+        if self._connection is not None:
+            return
+        if self._external_connection is not None:
+            self._connection = self._external_connection
+            self._connection.set_handlers(
+                on_request=self._handle_request,
+                on_notification=self._handle_notification,
+            )
+            await self._connection.start()
+            return
+        child_env = None
+        if self.env is not None:
+            child_env = {**os.environ, **self.env}
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self.command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.cwd,
+                env=child_env,
+                limit=self.max_line_bytes,
+            )
+        except (OSError, ValueError) as error:
+            raise ACPTransportError(f"Failed to launch ACP agent: {error}") from error
+        if process.stdin is None or process.stdout is None or process.stderr is None:
+            process.kill()
+            await process.wait()
+            raise ACPTransportError("ACP subprocess did not expose piped stdio")
+        self._process = process
+        self._connection = JsonRpcConnection(
+            process.stdout,
+            process.stdin,
+            on_request=self._handle_request,
+            on_notification=self._handle_notification,
+        )
+        self._stderr_task = asyncio.create_task(self._drain_stderr(process))
+        await self._connection.start()
+
+    async def _emit_stderr_line(self, raw: bytes) -> None:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if self.stderr_handler is None:
+            logger.debug("ACP agent stderr: %s", line)
+            return
+        try:
+            result = self.stderr_handler(line)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("ACP stderr handler failed", exc_info=True)
+
+    async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
+        stream = process.stderr
+        if stream is None:
+            return
+        buffer = b""
+        try:
+            while True:
+                chunk = await stream.read(64 * 1024)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    await self._emit_stderr_line(line)
+                if len(buffer) >= self.max_line_bytes:
+                    line, buffer = buffer, b""
+                    await self._emit_stderr_line(line)
+            if buffer:
+                await self._emit_stderr_line(buffer)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("ACP stderr drain failed", exc_info=True)
+
+    async def initialize(self) -> InitializeResponse:
+        """Perform ACP protocol negotiation if not already done."""
+        if self._initialized and self._init_response is not None:
+            return self._init_response
+        await self.start()
+        connection = self._require_connection()
+        request = InitializeRequest(
+            protocol_version=ACP_PROTOCOL_VERSION,
+            client_capabilities=self.client_capabilities,
+            client_info=self.client_info,
+        )
+        raw = await connection.request("initialize", msgspec.to_builtins(request))
+        try:
+            response = msgspec.convert(
+                raw,
+                type=InitializeResponse,
+                strict=False,
+            )
+        except (msgspec.ValidationError, TypeError, ValueError) as error:
+            raise ACPTransportError(
+                "Invalid initialize response from ACP agent"
+            ) from error
+        if response.protocol_version != ACP_PROTOCOL_VERSION:
+            raise ACPTransportError(
+                f"Unsupported ACP protocol version {response.protocol_version}; "
+                f"expected {ACP_PROTOCOL_VERSION}"
+            )
+        self._init_response = response
+        self._initialized = True
+        return response
+
+    async def new_session(
+        self,
+        cwd: str | Path,
+        *,
+        mcp_servers: Sequence[Mapping[str, Any]] | None = None,
+    ) -> SessionNewResponse:
+        """Create one ACP session in an absolute working directory."""
+        await self.initialize()
+        request = SessionNewRequest(
+            cwd=str(cwd),
+            mcp_servers=[dict(server) for server in (mcp_servers or ())],
+        )
+        raw = await self._require_connection().request(
+            "session/new",
+            msgspec.to_builtins(request),
+        )
+        try:
+            return msgspec.convert(raw, type=SessionNewResponse, strict=False)
+        except (msgspec.ValidationError, TypeError, ValueError) as error:
+            raise ACPTransportError(
+                "Invalid session/new response from ACP agent"
+            ) from error
+
+    async def load_session(
+        self,
+        session_id: str,
+        cwd: str | Path,
+        *,
+        mcp_servers: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Request replay/loading of an existing ACP session."""
+        await self.initialize()
+        params = {
+            "sessionId": session_id,
+            "cwd": str(cwd),
+            "mcpServers": [dict(server) for server in (mcp_servers or ())],
+        }
+        await self._require_connection().request("session/load", params)
+
+    async def authenticate(self, method_id: str) -> None:
+        """Authenticate with an advertised ACP auth method."""
+        await self.initialize()
+        await self._require_connection().request(
+            "authenticate",
+            {"methodId": method_id},
+        )
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: str | Sequence[ContentBlock],
+        *,
+        on_update: UpdateHandler | None = None,
+    ) -> PromptResponse:
+        """Run one prompt turn and return its ACP stop reason.
+
+        Cancelling the local task does not cancel the remote turn; call
+        :meth:`cancel` first and then await the prompt response.
+        """
+        if session_id in self._prompt_cancel_events:
+            raise ACPError(
+                INVALID_REQUEST,
+                f"Session {session_id!r} already has an active prompt",
+            )
+        cancel_event = asyncio.Event()
+        self._prompt_cancel_events[session_id] = cancel_event
+        handlers: list[UpdateHandler] | None = None
+        try:
+            await self.initialize()
+            if isinstance(prompt, str):
+                blocks: list[ContentBlock] = [TextContentBlock(text=prompt)]
+            else:
+                blocks = list(prompt)
+            if not blocks:
+                raise ValueError("`prompt` must contain at least one content block")
+            request = SessionPromptRequest(session_id=session_id, prompt=blocks)
+            handlers = self._update_handlers.setdefault(session_id, [])
+            if on_update is not None:
+                handlers.append(on_update)
+            raw = await self._require_connection().request(
+                "session/prompt",
+                msgspec.to_builtins(request),
+            )
+        finally:
+            if self._prompt_cancel_events.get(session_id) is cancel_event:
+                self._prompt_cancel_events.pop(session_id, None)
+            if on_update is not None and handlers is not None:
+                if on_update in handlers:
+                    handlers.remove(on_update)
+                if not handlers and self._update_handlers.get(session_id) is handlers:
+                    self._update_handlers.pop(session_id, None)
+        try:
+            return msgspec.convert(raw, type=PromptResponse, strict=False)
+        except (msgspec.ValidationError, TypeError, ValueError) as error:
+            raise ACPTransportError(
+                "Invalid session/prompt response from ACP agent"
+            ) from error
+
+    async def cancel(self, session_id: str) -> None:
+        """Send the session/cancel notification and cancel pending permissions."""
+        await self.initialize()
+        cancel_event = self._prompt_cancel_events.get(session_id)
+        if cancel_event is not None:
+            cancel_event.set()
+        await self._require_connection().notify(
+            "session/cancel",
+            msgspec.to_builtins(SessionCancelParams(session_id=session_id)),
+        )
+
+    async def close(self) -> None:  # noqa: C901
+        """Close the connection, stop the child process, and release tasks."""
+        for event in self._prompt_cancel_events.values():
+            event.set()
+        self._prompt_cancel_events.clear()
+        self._update_handlers.clear()
+        connection = self._connection
+        self._connection = None
+        self._external_connection = None
+        if connection is not None:
+            try:
+                await connection.aclose()
+            except Exception:
+                logger.debug("ACP connection close failed", exc_info=True)
+        process = self._process
+        self._process = None
+        if process is not None:
+            try:
+                if process.stdin is not None and not process.stdin.is_closing():
+                    process.stdin.close()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except TimeoutError:
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=2.0)
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
+            except ProcessLookupError:
+                pass
+        if self._stderr_task is not None:
+            if not self._stderr_task.done():
+                self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+            self._stderr_task = None
+        self._initialized = False
+        self._init_response = None
+
+    async def __aenter__(self) -> ACPClient:
+        try:
+            await self.start()
+            await self.initialize()
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        await self.close()
+
+    def _require_connection(self) -> JsonRpcConnection:
+        if self._connection is None:
+            raise ACPTransportError("ACP client is not connected")
+        return self._connection
+
+    async def _handle_request(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+    ) -> Any:
+        if method == "session/request_permission":
+            return await self._request_permission(params)
+        raise ACPError(METHOD_NOT_FOUND, f"Unknown client method {method!r}")
+
+    async def _request_permission(  # noqa: C901
+        self,
+        params: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        try:
+            request = msgspec.convert(
+                params or {},
+                type=RequestPermissionParams,
+                strict=False,
+            )
+        except (msgspec.ValidationError, TypeError, ValueError) as error:
+            raise ACPError(
+                INVALID_PARAMS,
+                f"Invalid permission request: {error}",
+            ) from error
+        handler = self.permission_handler
+        if handler is None:
+            return {"outcome": {"outcome": PermissionOutcomeKind.CANCELLED}}
+        cancel_event = self._prompt_cancel_events.get(request.session_id)
+        if cancel_event is not None and cancel_event.is_set():
+            return {"outcome": {"outcome": PermissionOutcomeKind.CANCELLED}}
+
+        async def invoke_handler():
+            selected = handler(request)
+            if inspect.isawaitable(selected):
+                selected = await selected
+            return selected
+
+        if cancel_event is None:
+            try:
+                selected = await invoke_handler()
+            except ACPError:
+                raise
+            except Exception as error:
+                raise ACPError(
+                    INTERNAL_ERROR,
+                    f"Permission handler failed: {error}",
+                ) from error
+            return self._permission_result(selected, request)
+
+        handler_task = asyncio.create_task(invoke_handler())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {handler_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_event.is_set() or handler_task not in done:
+                return {"outcome": {"outcome": PermissionOutcomeKind.CANCELLED}}
+            try:
+                selected = handler_task.result()
+            except ACPError:
+                raise
+            except Exception as error:
+                raise ACPError(
+                    INTERNAL_ERROR,
+                    f"Permission handler failed: {error}",
+                ) from error
+            return self._permission_result(selected, request)
+        finally:
+            for task in (handler_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                handler_task,
+                cancel_task,
+                return_exceptions=True,
+            )
+
+    @staticmethod
+    def _permission_result(
+        selected: Any,
+        request: RequestPermissionParams,
+    ) -> dict[str, Any]:
+        if selected is None:
+            outcome = PermissionOutcome(outcome=PermissionOutcomeKind.CANCELLED)
+            return msgspec.to_builtins(RequestPermissionResponse(outcome=outcome))
+        if isinstance(selected, RequestPermissionResponse):
+            return msgspec.to_builtins(selected)
+        if isinstance(selected, PermissionOutcome):
+            return msgspec.to_builtins(RequestPermissionResponse(outcome=selected))
+        if isinstance(selected, str):
+            offered = {option.option_id for option in request.options}
+            if selected not in offered:
+                raise ACPError(
+                    INTERNAL_ERROR,
+                    f"Permission handler selected unknown option {selected!r}",
+                )
+            outcome = PermissionOutcome(
+                outcome=PermissionOutcomeKind.SELECTED,
+                option_id=selected,
+            )
+            return msgspec.to_builtins(RequestPermissionResponse(outcome=outcome))
+        raise ACPError(INTERNAL_ERROR, "Permission handler returned an invalid outcome")
+
+    async def _handle_notification(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+    ) -> None:
+        if method != "session/update" or params is None:
+            return
+        session_id = params.get("sessionId")
+        update = params.get("update")
+        if not isinstance(session_id, str) or not isinstance(update, dict):
+            return
+        callbacks = [
+            *(() if self.update_handler is None else (self.update_handler,)),
+            *self._update_handlers.get(session_id, ()),
+        ]
+        for callback in callbacks:
+            try:
+                result = callback(session_id, update)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("ACP update handler failed")
+
+
+__all__ = ["ACPClient", "PermissionHandler", "UpdateHandler"]
