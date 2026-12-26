@@ -72,8 +72,9 @@ The server implements the stable ACP v1 baseline:
 - `initialize` negotiates `protocolVersion: 1` and advertises text-only prompt
   capabilities (`image`, `audio`, and `embeddedContext` are false), no auth
   methods, and no session-load capability.
-- `session/new` requires an absolute existing `cwd` and currently accepts only
-  an empty `mcpServers` list.
+- `session/new` requires an absolute existing `cwd` and connects client-supplied
+  MCP `stdio` servers (`name`, `command`, `args`, optional `cwd`/`env`) for the
+  session; HTTP/SSE MCP transports are rejected because they are not advertised.
 - `session/prompt` runs one turn through the shared `AgentService`, streaming
   `session/update` notifications:
   - `agent_message_chunk` for assistant text (split so each frame stays below
@@ -174,11 +175,10 @@ class Coordinator(nn.Agent):
 Without an injected `client`, `ACPAgent` starts a fresh ACP client and session
 per call and closes both afterward. With an injected `ACPClient`, the tool
 serializes calls, reuses one session across calls, does not close the client,
-and temporarily overrides/restores its permission handler only during a call
-when the tool has an explicit handler or `auto_approve=True`.
-`auto_approve=True` selects the first offered allow option when no explicit
-permission handler is configured; the default client handler cancels
-permission requests.
+and scopes any explicit `permission_handler`/`auto_approve` policy to its own
+prompt turn without mutating the client's global handler. `auto_approve=True`
+selects the first offered allow option when no explicit permission handler is
+configured; the default client handler cancels permission requests.
 
 ## Current Scope
 
@@ -189,5 +189,5 @@ permission requests.
 - Python client and msgflux `ACPAgent` tool wrapper.
 - Not included in this first slice: ACP v2 Preview, `session/load`,
   `session/list`, `session/resume`, `session/close`, auth methods, client
-  `fs/*` or `terminal/*` handlers, MCP server configuration, image/audio/embedded
+  `fs/*` or `terminal/*` handlers, HTTP/SSE MCP transports, image/audio/embedded
   resource prompts, and durable approval pause/resume bridging.

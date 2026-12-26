@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -372,6 +373,10 @@ class _ACPSession:
         self.cwd = cwd
         self.lease = lease
         self.hook_handles: list[Any] = []
+        self.mcp_servers_installed = False
+        self.mcp_clients: list[Any] = []
+        self.mcp_tool_names: list[str] = []
+        self.mcp_namespaces: list[str] = []
         self.tracker = _ToolTracker(self)
         self.cancel_event = asyncio.Event()
         self.active_turn: _PromptTurn | None = None
@@ -504,6 +509,10 @@ class ACPAgentServer:
                 handle.remove()
             session.hook_handles.clear()
             try:
+                await self._cleanup_mcp_servers(session)
+            except Exception:
+                logger.debug("ACP MCP close failed", exc_info=True)
+            try:
                 await session.lease.aclose()
             except Exception:
                 logger.debug("ACP session lease close failed", exc_info=True)
@@ -629,11 +638,7 @@ class ACPAgentServer:
         params: dict[str, Any] | None,
     ) -> SessionNewResponse:
         request = _decode_params(params, SessionNewRequest)
-        if request.mcp_servers:
-            raise ACPError(
-                INVALID_PARAMS,
-                "MCP server configuration is not supported by this ACP server yet",
-            )
+        mcp_configs = self._parse_mcp_servers(request.mcp_servers)
         cwd = Path(request.cwd)
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ACPError(
@@ -667,14 +672,201 @@ class ACPAgentServer:
                         Hook(event="before_tool", handler=handler),
                     )
                     session.hook_handles.append(handle)
+            if mcp_configs:
+                await self._install_mcp_servers(session, mcp_configs)
         except BaseException:
+            try:
+                await self._cleanup_mcp_servers(session)
+            except Exception:
+                logger.debug("ACP MCP cleanup failed", exc_info=True)
             for handle in session.hook_handles:
                 handle.remove()
             session.hook_handles.clear()
             await lease.aclose()
+            try:
+                await self.service.delete_thread(session_id)
+            except Exception:
+                logger.debug("ACP failed-session cleanup failed", exc_info=True)
             raise
         self._sessions[session_id] = session
         return SessionNewResponse(session_id=session_id)
+
+    @staticmethod
+    def _parse_mcp_servers(  # noqa: C901
+        entries: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        configs: list[dict[str, Any]] = []
+        names: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                raise ACPError(
+                    INVALID_PARAMS, "Each MCP server entry must be an object"
+                )
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ACPError(
+                    INVALID_PARAMS,
+                    "Each MCP server entry requires a non-empty string `name`",
+                )
+            if name in names:
+                raise ACPError(
+                    INVALID_PARAMS,
+                    f"Duplicate MCP server name {name!r}",
+                )
+            names.add(name)
+            server_type = entry.get("type")
+            if server_type not in (None, "stdio"):
+                if server_type in {"http", "sse"}:
+                    raise ACPError(
+                        INVALID_PARAMS,
+                        f"MCP transport {server_type!r} is not supported; "
+                        "only stdio is supported",
+                    )
+                raise ACPError(
+                    INVALID_PARAMS,
+                    f"Unknown MCP server type {server_type!r}",
+                )
+            command = entry.get("command")
+            if not isinstance(command, str) or not command.strip():
+                raise ACPError(
+                    INVALID_PARAMS,
+                    f"MCP server {name!r} requires a non-empty string `command`",
+                )
+            args = entry.get("args", [])
+            if args is None:
+                args = []
+            if not isinstance(args, list) or not all(
+                isinstance(item, str) for item in args
+            ):
+                raise ACPError(
+                    INVALID_PARAMS,
+                    f"MCP server {name!r} `args` must be a list of strings",
+                )
+            config: dict[str, Any] = {
+                "name": name,
+                "transport": "stdio",
+                "command": command,
+                "args": list(args),
+            }
+            cwd = entry.get("cwd")
+            if cwd is not None:
+                if not isinstance(cwd, str) or not cwd:
+                    raise ACPError(
+                        INVALID_PARAMS,
+                        f"MCP server {name!r} `cwd` must be a non-empty string",
+                    )
+                config["cwd"] = cwd
+            raw_env = entry.get("env")
+            env: dict[str, str] = {}
+            if isinstance(raw_env, Mapping):
+                for key, value in raw_env.items():
+                    if not isinstance(key, str) or not isinstance(value, str):
+                        raise ACPError(
+                            INVALID_PARAMS,
+                            f"MCP server {name!r} env must map strings to strings",
+                        )
+                    env[key] = value
+            elif raw_env is not None:
+                if not isinstance(raw_env, list):
+                    raise ACPError(
+                        INVALID_PARAMS,
+                        f"MCP server {name!r} `env` must be a list of name/value pairs",
+                    )
+                for item in raw_env:
+                    if (
+                        not isinstance(item, Mapping)
+                        or not isinstance(item.get("name"), str)
+                        or not isinstance(item.get("value"), str)
+                    ):
+                        raise ACPError(
+                            INVALID_PARAMS,
+                            f"MCP server {name!r} env entries need string name/value",
+                        )
+                    env[item["name"]] = item["value"]
+            if env:
+                config["env"] = {**os.environ, **env}
+            configs.append(config)
+        return configs
+
+    async def _install_mcp_servers(  # noqa: C901
+        self,
+        session: _ACPSession,
+        configs: list[dict[str, Any]],
+    ) -> None:
+        from msgflux.protocols.mcp import MCPClient  # noqa: PLC0415
+
+        library = session.lease.session.agent.tool_library
+        existing_names = set(library.mcp_clients) | set(session.mcp_namespaces)
+        for config in configs:
+            if config["name"] in existing_names:
+                raise ACPError(
+                    INVALID_PARAMS,
+                    f"MCP server name {config['name']!r} is already configured",
+                )
+        created_clients: list[Any] = []
+        added_tools: list[str] = []
+        namespaces: list[str] = []
+        try:
+            for config in configs:
+                client = MCPClient.from_stdio(
+                    command=config["command"],
+                    args=config.get("args"),
+                    cwd=config.get("cwd"),
+                    env=config.get("env"),
+                )
+                await client.connect()
+                created_clients.append(client)
+                tools = await client.list_tools(use_cache=False)
+                for tool_info in tools:
+                    tool = library.create_mcp_tool(
+                        name=tool_info.name,
+                        mcp_client=client,
+                        mcp_tool_info=tool_info,
+                        namespace=config["name"],
+                        config={},
+                    )
+                    added_tools.append(library.add(tool))
+                namespaces.append(config["name"])
+        except BaseException as error:
+            for tool_name in reversed(added_tools):
+                try:
+                    library.remove(tool_name)
+                except Exception:
+                    logger.debug("ACP MCP rollback tool removal failed", exc_info=True)
+            for client in reversed(created_clients):
+                try:
+                    await client.disconnect()
+                except Exception:
+                    logger.debug("ACP MCP rollback disconnect failed", exc_info=True)
+            if isinstance(error, ACPError):
+                raise
+            raise ACPError(
+                INTERNAL_ERROR,
+                f"Failed to connect MCP server: {error}",
+            ) from error
+        session.mcp_clients.extend(created_clients)
+        session.mcp_tool_names.extend(added_tools)
+        session.mcp_namespaces.extend(namespaces)
+        session.mcp_servers_installed = True
+
+    async def _cleanup_mcp_servers(self, session: _ACPSession) -> None:
+        if not session.mcp_servers_installed:
+            return
+        library = session.lease.session.agent.tool_library
+        for tool_name in reversed(session.mcp_tool_names):
+            try:
+                library.remove(tool_name)
+            except Exception:
+                logger.debug("ACP MCP tool removal failed", exc_info=True)
+        for client in reversed(session.mcp_clients):
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.debug("ACP MCP client disconnect failed", exc_info=True)
+        session.mcp_clients.clear()
+        session.mcp_tool_names.clear()
+        session.mcp_namespaces.clear()
+        session.mcp_servers_installed = False
 
     def _flatten_prompt(self, request: SessionPromptRequest) -> str:
         parts: list[str] = []

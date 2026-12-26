@@ -85,7 +85,7 @@ class ACPAgent:
         async with self._lock:
             return await self._run_unlocked(message)
 
-    async def _run_unlocked(self, message: str) -> str:  # noqa: C901
+    async def _run_unlocked(self, message: str) -> str:
         if not isinstance(message, str) or not message.strip():
             raise ValueError("`message` must be a non-empty string")
         owned = self.client is None
@@ -103,11 +103,6 @@ class ACPAgent:
             )
         if client is None:
             raise RuntimeError("ACP client is unavailable")
-        previous_handler = client.permission_handler
-        overridden = False
-        if handler is not None and previous_handler is not handler:
-            client.permission_handler = handler
-            overridden = True
         try:
             await client.start()
             await client.initialize()
@@ -129,12 +124,15 @@ class ACPAgent:
                 ):
                     chunks.append(content["text"])
 
-            response = await client.prompt(session_id, message, on_update=on_update)
+            response = await client.prompt(
+                session_id,
+                message,
+                on_update=on_update,
+                permission_handler=handler,
+            )
             self.last_stop_reason = response.stop_reason
             return "".join(chunks)
         finally:
-            if overridden and client.permission_handler is handler:
-                client.permission_handler = previous_handler
             if owned:
                 await client.close()
                 self.session_id = None

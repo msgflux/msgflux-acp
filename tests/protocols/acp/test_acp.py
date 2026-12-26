@@ -910,6 +910,162 @@ async def test_threaded_reader_enforces_line_size_and_reports_eof():
 
 
 @pytest.mark.asyncio
+async def test_prompt_waits_for_slow_async_update_callbacks(tmp_path):
+    text = "stream chunk with unicode é and newline\n" * 40
+
+    def factory(_thread):
+        return AgentSession(_agent(text))
+
+    received: list[str] = []
+
+    async def slow_update(_session_id, update):
+        await asyncio.sleep(0.002)
+        if update.get("sessionUpdate") == "agent_message_chunk":
+            content = update.get("content") or {}
+            if content.get("type") == "text":
+                received.append(content["text"])
+
+    async with _harness(
+        factory,
+        server_kwargs={"max_text_chunk_bytes": 64},
+        client_kwargs={"update_handler": slow_update},
+    ) as (_service, client, _server, _conn):
+        await client.initialize()
+        session = await client.new_session(tmp_path)
+        response = await client.prompt(session.session_id, "stream")
+        assert response.stop_reason == "end_turn"
+        assert len(received) > 1
+        assert "".join(received) == text
+
+
+@pytest.mark.asyncio
+async def test_shared_client_scopes_permission_handlers_per_session(tmp_path):
+    calls: list[str] = []
+
+    def lookup(query: str) -> str:
+        calls.append(query)
+        return "looked up"
+
+    def factory(_thread):
+        return AgentSession(
+            _agent(
+                tools=[lookup],
+                side_effect=[
+                    _tool_response("lookup", {"query": "same"}),
+                    _response("final"),
+                ],
+            )
+        )
+
+    async with _harness(
+        factory,
+        server_kwargs={"request_permissions": True},
+    ) as (_service, client, _server, _conn):
+        await client.initialize()
+        seen: list[tuple[str, str | None]] = []
+
+        async def allow_handler(params):
+            seen.append(("allow", params.tool_call.tool_call_id))
+            return "allow_once"
+
+        async def reject_handler(params):
+            seen.append(("reject", params.tool_call.tool_call_id))
+            return "reject_once"
+
+        allow_tool = ACPAgent(
+            client=client,
+            cwd=tmp_path,
+            permission_handler=allow_handler,
+        )
+        reject_tool = ACPAgent(
+            client=client,
+            cwd=tmp_path,
+            permission_handler=reject_handler,
+        )
+        results = await asyncio.gather(
+            allow_tool.acall("go allow"),
+            reject_tool.acall("go reject"),
+        )
+        assert results == ["final", "final"]
+        assert calls == ["same"]
+        assert len(seen) == 2
+        assert {policy for policy, _ in seen} == {"allow", "reject"}
+        assert allow_tool.session_id != reject_tool.session_id
+        assert client.permission_handler is None
+
+
+@pytest.mark.asyncio
+async def test_session_new_connects_stdio_mcp_servers(tmp_path):
+    script = Path(__file__).with_name("mcp_stdio_fixture.py")
+
+    def factory(_thread):
+        return AgentSession(
+            _agent(
+                tools=[],
+                side_effect=[
+                    _tool_response("demo__echo", {"text": "hello mcp"}),
+                    _response("mcp done"),
+                ],
+            )
+        )
+
+    async with _harness(
+        factory,
+        server_kwargs={"request_permissions": True},
+    ) as (_service, client, server, _conn):
+        await client.initialize()
+        session = await client.new_session(
+            tmp_path,
+            mcp_servers=[
+                {
+                    "name": "demo",
+                    "command": sys.executable,
+                    "args": [str(script)],
+                    "env": [{"name": "ACP_MCP_MARK", "value": "1"}],
+                }
+            ],
+        )
+        agent = server._sessions[session.session_id].lease.session.agent
+        assert "demo__echo" in agent.tool_library.get_tool_names()
+        permission_tools: list[str | None] = []
+
+        async def allow_mcp_tool(params):
+            permission_tools.append(params.tool_call.name)
+            return "allow_once"
+
+        # Reconnect through a fresh prompt with a scoped handler.
+        updates: list[dict] = []
+        response = await client.prompt(
+            session.session_id,
+            "call mcp",
+            on_update=lambda _sid, update: updates.append(update),
+            permission_handler=allow_mcp_tool,
+        )
+        assert response.stop_reason == "end_turn"
+        assert "demo__echo" in permission_tools
+        assert any(
+            update.get("sessionUpdate") == "tool_call_update"
+            and update.get("status") == "completed"
+            and "echo:hello mcp" in update["content"][0]["content"]["text"]
+            for update in updates
+            if update.get("content")
+        )
+
+        with pytest.raises(ACPRequestError) as http_error:
+            await client.new_session(
+                tmp_path,
+                mcp_servers=[
+                    {
+                        "type": "http",
+                        "name": "remote",
+                        "url": "http://127.0.0.1:1/mcp",
+                    }
+                ],
+            )
+        assert http_error.value.code == INVALID_PARAMS
+
+
+@pytest.mark.asyncio
 async def test_cli_config_manifest_subprocess(tmp_path):
     script = Path(sys.executable).with_name("msgflux-acp")
     if not script.exists():

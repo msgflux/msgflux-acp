@@ -107,6 +107,7 @@ class ACPClient:
         self._init_response: InitializeResponse | None = None
         self._update_handlers: dict[str, list[UpdateHandler]] = {}
         self._prompt_cancel_events: dict[str, asyncio.Event] = {}
+        self._turn_permission_handlers: dict[str, PermissionHandler] = {}
 
     @classmethod
     async def connect(
@@ -313,12 +314,13 @@ class ACPClient:
             {"methodId": method_id},
         )
 
-    async def prompt(
+    async def prompt(  # noqa: C901
         self,
         session_id: str,
         prompt: str | Sequence[ContentBlock],
         *,
         on_update: UpdateHandler | None = None,
+        permission_handler: PermissionHandler | None = None,
     ) -> PromptResponse:
         """Run one prompt turn and return its ACP stop reason.
 
@@ -332,6 +334,8 @@ class ACPClient:
             )
         cancel_event = asyncio.Event()
         self._prompt_cancel_events[session_id] = cancel_event
+        if permission_handler is not None:
+            self._turn_permission_handlers[session_id] = permission_handler
         handlers: list[UpdateHandler] | None = None
         try:
             await self.initialize()
@@ -352,6 +356,11 @@ class ACPClient:
         finally:
             if self._prompt_cancel_events.get(session_id) is cancel_event:
                 self._prompt_cancel_events.pop(session_id, None)
+            if (
+                permission_handler is not None
+                and self._turn_permission_handlers.get(session_id) is permission_handler
+            ):
+                self._turn_permission_handlers.pop(session_id, None)
             if on_update is not None and handlers is not None:
                 if on_update in handlers:
                     handlers.remove(on_update)
@@ -380,6 +389,7 @@ class ACPClient:
         for event in self._prompt_cancel_events.values():
             event.set()
         self._prompt_cancel_events.clear()
+        self._turn_permission_handlers.clear()
         self._update_handlers.clear()
         connection = self._connection
         self._connection = None
@@ -455,7 +465,9 @@ class ACPClient:
                 INVALID_PARAMS,
                 f"Invalid permission request: {error}",
             ) from error
-        handler = self.permission_handler
+        handler = self._turn_permission_handlers.get(request.session_id)
+        if handler is None:
+            handler = self.permission_handler
         if handler is None:
             return {"outcome": {"outcome": PermissionOutcomeKind.CANCELLED}}
         cancel_event = self._prompt_cancel_events.get(request.session_id)

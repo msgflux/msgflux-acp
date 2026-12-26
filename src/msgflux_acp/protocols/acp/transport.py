@@ -162,7 +162,9 @@ class JsonRpcConnection:
         self._write_lock = asyncio.Lock()
         self._pending: dict[tuple[type, Any], asyncio.Future[Any]] = {}
         self._request_tasks: set[asyncio.Task[Any]] = set()
-        self._notifications: asyncio.Queue[JsonRpcNotification | None] = asyncio.Queue()
+        self._inbox: asyncio.Queue[JsonRpcNotification | JsonRpcResponse | None] = (
+            asyncio.Queue()
+        )
         self._next_request_id = 1
         self._reader_task: asyncio.Task[Any] | None = None
         self._notification_task: asyncio.Task[Any] | None = None
@@ -207,7 +209,7 @@ class JsonRpcConnection:
             if not self._reader_task.done():
                 self._reader_task.cancel()
             await asyncio.gather(self._reader_task, return_exceptions=True)
-        self._notifications.put_nowait(None)
+        self._inbox.put_nowait(None)
         tasks = [task for task in self._request_tasks if task is not current]
         for task in tasks:
             if not task.done():
@@ -332,10 +334,10 @@ class JsonRpcConnection:
                     continue
                 if isinstance(message, JsonRpcRequest):
                     self._spawn_request(message)
-                elif isinstance(message, JsonRpcNotification):
-                    self._notifications.put_nowait(message)
                 else:
-                    self._handle_response(message)
+                    # Keep responses behind earlier notifications so a request
+                    # cannot complete before its session updates are delivered.
+                    self._inbox.put_nowait(message)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -343,7 +345,7 @@ class JsonRpcConnection:
         finally:
             self._closed = True
             self._closing.set()
-            self._notifications.put_nowait(None)
+            self._inbox.put_nowait(None)
             self._fail_pending(ACPTransportError("ACP stream closed"))
 
     async def _safe_error_response(
@@ -385,9 +387,12 @@ class JsonRpcConnection:
 
     async def _notification_worker(self) -> None:
         while True:
-            message = await self._notifications.get()
+            message = await self._inbox.get()
             if message is None:
                 return
+            if isinstance(message, JsonRpcResponse):
+                self._handle_response(message)
+                continue
             handler = self._on_notification
             if handler is None:
                 continue
