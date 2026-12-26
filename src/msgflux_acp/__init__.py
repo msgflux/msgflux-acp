@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from importlib import import_module
 
-__version__ = "0.1.0"
+from msgflux_acp.version import __version__
 
 _LAZY_IMPORTS = {
     "ACP_AGENT_METHODS": ("msgflux_acp.protocols.acp.types", "ACP_AGENT_METHODS"),
