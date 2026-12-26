@@ -147,9 +147,11 @@ async def run_agent():
 `ACPClient.connect()` spawns the child, sets up NDJSON framing with a large
 line buffer, drains stderr, and completes `initialize`. Call `client.cancel()`
 to send `session/cancel`; pending permission handlers for that session receive
-a cancelled outcome. A spawned subprocess and an injected `JsonRpcConnection`
-are both dedicated to the `ACPClient` and closed by `close()` or the async
-context manager.
+a cancelled outcome. Session update callbacks run per session in order and
+`prompt()` waits for all earlier updates before returning, while callbacks may
+issue other ACP calls on the same client without deadlocking. A spawned
+subprocess and an injected `JsonRpcConnection` are both dedicated to the
+`ACPClient` and closed by `close()` or the async context manager.
 
 For msgflux Agents, `ACPAgent` is a plain callable tool. Pass `name` when
 exposing more than one remote agent in the same `tools` list:

@@ -910,6 +910,85 @@ async def test_threaded_reader_enforces_line_size_and_reports_eof():
 
 
 @pytest.mark.asyncio
+async def test_update_callback_can_issue_acp_calls_during_turn(tmp_path):
+    def factory(_thread):
+        return AgentSession(_agent("callback reply"))
+
+    async with _harness(factory) as (_service, client, _server, _conn):
+        await client.initialize()
+        session = await client.new_session(tmp_path)
+        nested_sessions = []
+
+        async def on_update(_session_id, update):
+            if (
+                update.get("sessionUpdate") == "agent_message_chunk"
+                and not nested_sessions
+            ):
+                nested = await asyncio.wait_for(
+                    client.new_session(tmp_path),
+                    timeout=2,
+                )
+                nested_sessions.append(nested.session_id)
+
+        response = await asyncio.wait_for(
+            client.prompt(session.session_id, "hello", on_update=on_update),
+            timeout=3,
+        )
+        assert response.stop_reason == "end_turn"
+        assert nested_sessions
+
+
+@pytest.mark.asyncio
+async def test_transport_eof_does_not_discard_resolved_response():
+    reader_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    writer_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pending_notification(_method, _params):
+        started.set()
+        await release.wait()
+
+    connection = JsonRpcConnection(
+        _QueueReader(reader_queue),
+        _QueueWriter(writer_queue),
+        on_notification=pending_notification,
+    )
+    await connection.start()
+    try:
+        request_task = asyncio.create_task(connection.request("ping", {}))
+        request_raw = await asyncio.wait_for(writer_queue.get(), timeout=2)
+        request_id = msgspec.json.decode(request_raw)["id"]
+        notification = msgspec.json.encode(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "hi"},
+                    },
+                },
+            }
+        )
+        response = msgspec.json.encode(
+            {"jsonrpc": "2.0", "id": request_id, "result": {"ok": True}}
+        )
+        reader_queue.put_nowait(notification + b"\n")
+        reader_queue.put_nowait(response + b"\n")
+        reader_queue.put_nowait(b"")
+        result = await asyncio.wait_for(request_task, timeout=2)
+        assert result == {"ok": True}
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert not release.is_set()
+        release.set()
+    finally:
+        release.set()
+        await connection.aclose()
+
+
+@pytest.mark.asyncio
 async def test_prompt_waits_for_slow_async_update_callbacks(tmp_path):
     text = "stream chunk with unicode é and newline\n" * 40
 

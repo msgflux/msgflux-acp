@@ -162,12 +162,9 @@ class JsonRpcConnection:
         self._write_lock = asyncio.Lock()
         self._pending: dict[tuple[type, Any], asyncio.Future[Any]] = {}
         self._request_tasks: set[asyncio.Task[Any]] = set()
-        self._inbox: asyncio.Queue[JsonRpcNotification | JsonRpcResponse | None] = (
-            asyncio.Queue()
-        )
+        self._notification_tasks: set[asyncio.Task[Any]] = set()
         self._next_request_id = 1
         self._reader_task: asyncio.Task[Any] | None = None
-        self._notification_task: asyncio.Task[Any] | None = None
         self._closed = False
         self._closing = asyncio.Event()
 
@@ -186,10 +183,9 @@ class JsonRpcConnection:
         return self._closed
 
     async def start(self) -> None:
-        """Start the receive and notification worker tasks."""
+        """Start the receive loop task."""
         if self._reader_task is not None:
             return
-        self._notification_task = asyncio.create_task(self._notification_worker())
         self._reader_task = asyncio.create_task(self._read_loop())
 
     async def wait_closed(self) -> None:
@@ -209,20 +205,22 @@ class JsonRpcConnection:
             if not self._reader_task.done():
                 self._reader_task.cancel()
             await asyncio.gather(self._reader_task, return_exceptions=True)
-        self._inbox.put_nowait(None)
-        tasks = [task for task in self._request_tasks if task is not current]
+        tasks = [
+            *(
+                task
+                for task in self._request_tasks
+                if task is not current and not task.done()
+            ),
+            *(
+                task
+                for task in self._notification_tasks
+                if task is not current and not task.done()
+            ),
+        ]
         for task in tasks:
-            if not task.done():
-                task.cancel()
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if (
-            self._notification_task is not None
-            and self._notification_task is not current
-        ):
-            if not self._notification_task.done():
-                self._notification_task.cancel()
-            await asyncio.gather(self._notification_task, return_exceptions=True)
         self._fail_pending(ACPTransportError("ACP connection closed"))
         self._closing.set()
 
@@ -334,10 +332,10 @@ class JsonRpcConnection:
                     continue
                 if isinstance(message, JsonRpcRequest):
                     self._spawn_request(message)
+                elif isinstance(message, JsonRpcNotification):
+                    self._spawn_notification(message)
                 else:
-                    # Keep responses behind earlier notifications so a request
-                    # cannot complete before its session updates are delivered.
-                    self._inbox.put_nowait(message)
+                    self._handle_response(message)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -345,7 +343,6 @@ class JsonRpcConnection:
         finally:
             self._closed = True
             self._closing.set()
-            self._inbox.put_nowait(None)
             self._fail_pending(ACPTransportError("ACP stream closed"))
 
     async def _safe_error_response(
@@ -385,28 +382,34 @@ class JsonRpcConnection:
                 ACPError(INTERNAL_ERROR, "Internal error"),
             )
 
-    async def _notification_worker(self) -> None:
-        while True:
-            message = await self._inbox.get()
-            if message is None:
-                return
-            if isinstance(message, JsonRpcResponse):
-                self._handle_response(message)
-                continue
-            handler = self._on_notification
-            if handler is None:
-                continue
-            try:
-                result = handler(message.method, message.params)
-                if inspect.isawaitable(result):
-                    await result
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception(
-                    "ACP notification handler failed for %s",
-                    message.method,
-                )
+    def _spawn_notification(self, message: JsonRpcNotification) -> None:
+        handler = self._on_notification
+        if handler is None:
+            return
+        try:
+            result = handler(message.method, message.params)
+        except Exception:
+            logger.exception(
+                "ACP notification handler failed for %s",
+                message.method,
+            )
+            return
+        if inspect.isawaitable(result):
+            task = asyncio.create_task(self._await_notification(result, message.method))
+            self._notification_tasks.add(task)
+            task.add_done_callback(self._notification_tasks.discard)
+
+    @staticmethod
+    async def _await_notification(awaitable, method: str) -> None:
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "ACP notification handler failed for %s",
+                method,
+            )
 
     def _handle_response(self, response: JsonRpcResponse) -> None:
         key = (type(response.id), response.id)

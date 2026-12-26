@@ -48,6 +48,48 @@ UpdateHandler = Callable[[str, dict[str, Any]], Any]
 StderrHandler = Callable[[str], Any]
 
 
+class _SessionUpdateDispatcher:
+    """Serialized per-session delivery of session/update notifications."""
+
+    def __init__(self, client: ACPClient, session_id: str) -> None:
+        self._client = client
+        self._session_id = session_id
+        self._queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        self._barriers: set[asyncio.Future[None]] = set()
+        self._task = asyncio.create_task(self._run())
+
+    def enqueue(self, update: dict[str, Any]) -> None:
+        self._queue.put_nowait(("update", update))
+
+    def barrier(self) -> asyncio.Future[None]:
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._barriers.add(future)
+        future.add_done_callback(self._barriers.discard)
+        self._queue.put_nowait(("barrier", future))
+        return future
+
+    async def _run(self) -> None:
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                return
+            kind, value = item
+            if kind == "barrier":
+                if not value.done():
+                    value.set_result(None)
+                continue
+            await self._client._deliver_update(self._session_id, value)
+
+    async def aclose(self, error: BaseException) -> None:
+        for future in tuple(self._barriers):
+            if not future.done():
+                future.set_exception(error)
+        self._barriers.clear()
+        if not self._task.done():
+            self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
 class ACPClient:
     """Async ACP v1 client for one agent subprocess or connection."""
 
@@ -108,6 +150,7 @@ class ACPClient:
         self._update_handlers: dict[str, list[UpdateHandler]] = {}
         self._prompt_cancel_events: dict[str, asyncio.Event] = {}
         self._turn_permission_handlers: dict[str, PermissionHandler] = {}
+        self._update_dispatchers: dict[str, _SessionUpdateDispatcher] = {}
 
     @classmethod
     async def connect(
@@ -349,10 +392,20 @@ class ACPClient:
             handlers = self._update_handlers.setdefault(session_id, [])
             if on_update is not None:
                 handlers.append(on_update)
-            raw = await self._require_connection().request(
-                "session/prompt",
-                msgspec.to_builtins(request),
-            )
+            try:
+                raw = await self._require_connection().request(
+                    "session/prompt",
+                    msgspec.to_builtins(request),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                try:
+                    await self._wait_session_updates(session_id)
+                except Exception:
+                    logger.debug("Waiting for session updates failed", exc_info=True)
+                raise
+            await self._wait_session_updates(session_id)
         finally:
             if self._prompt_cancel_events.get(session_id) is cancel_event:
                 self._prompt_cancel_events.pop(session_id, None)
@@ -389,6 +442,10 @@ class ACPClient:
         for event in self._prompt_cancel_events.values():
             event.set()
         self._prompt_cancel_events.clear()
+        dispatchers = tuple(self._update_dispatchers.values())
+        self._update_dispatchers.clear()
+        for dispatcher in dispatchers:
+            await dispatcher.aclose(ACPTransportError("ACP client closed"))
         self._turn_permission_handlers.clear()
         self._update_handlers.clear()
         connection = self._connection
@@ -547,7 +604,7 @@ class ACPClient:
             return msgspec.to_builtins(RequestPermissionResponse(outcome=outcome))
         raise ACPError(INTERNAL_ERROR, "Permission handler returned an invalid outcome")
 
-    async def _handle_notification(
+    def _handle_notification(
         self,
         method: str,
         params: dict[str, Any] | None,
@@ -558,6 +615,17 @@ class ACPClient:
         update = params.get("update")
         if not isinstance(session_id, str) or not isinstance(update, dict):
             return
+        dispatcher = self._update_dispatchers.get(session_id)
+        if dispatcher is None:
+            dispatcher = _SessionUpdateDispatcher(self, session_id)
+            self._update_dispatchers[session_id] = dispatcher
+        dispatcher.enqueue(update)
+
+    async def _deliver_update(
+        self,
+        session_id: str,
+        update: dict[str, Any],
+    ) -> None:
         callbacks = [
             *(() if self.update_handler is None else (self.update_handler,)),
             *self._update_handlers.get(session_id, ()),
@@ -567,8 +635,16 @@ class ACPClient:
                 result = callback(session_id, update)
                 if inspect.isawaitable(result):
                     await result
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("ACP update handler failed")
+
+    async def _wait_session_updates(self, session_id: str) -> None:
+        dispatcher = self._update_dispatchers.get(session_id)
+        if dispatcher is None:
+            return
+        await dispatcher.barrier()
 
 
 __all__ = ["ACPClient", "PermissionHandler", "UpdateHandler"]
