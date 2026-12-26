@@ -58,33 +58,57 @@ class _SessionUpdateDispatcher:
         self._barriers: set[asyncio.Future[None]] = set()
         self._task = asyncio.create_task(self._run())
 
+    @property
+    def done(self) -> bool:
+        return self._task.done()
+
     def enqueue(self, update: dict[str, Any]) -> None:
         self._queue.put_nowait(("update", update))
 
+    def _barrier_done(self, future: asyncio.Future[None]) -> None:
+        self._barriers.discard(future)
+        if not future.cancelled():
+            future.exception()
+
     def barrier(self) -> asyncio.Future[None]:
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        if self._task.done():
+            future.set_exception(
+                ACPTransportError("ACP session update dispatcher stopped")
+            )
+            return future
         self._barriers.add(future)
-        future.add_done_callback(self._barriers.discard)
+        future.add_done_callback(self._barrier_done)
         self._queue.put_nowait(("barrier", future))
         return future
 
-    async def _run(self) -> None:
-        while True:
-            item = await self._queue.get()
-            if item is None:
-                return
-            kind, value = item
-            if kind == "barrier":
-                if not value.done():
-                    value.set_result(None)
-                continue
-            await self._client._deliver_update(self._session_id, value)
-
-    async def aclose(self, error: BaseException) -> None:
+    def _fail_barriers(self, error: BaseException) -> None:
         for future in tuple(self._barriers):
             if not future.done():
                 future.set_exception(error)
         self._barriers.clear()
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                item = await self._queue.get()
+                if item is None:
+                    return
+                kind, value = item
+                if kind == "barrier":
+                    if not value.done():
+                        value.set_result(None)
+                    continue
+                await self._client._deliver_update(self._session_id, value)
+        finally:
+            self._fail_barriers(
+                ACPTransportError("ACP session update dispatcher stopped")
+            )
+            self._client._drop_update_dispatcher(self._session_id, self)
+
+    async def aclose(self, error: BaseException) -> None:
+        self._fail_barriers(error)
         if not self._task.done():
             self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
@@ -616,10 +640,18 @@ class ACPClient:
         if not isinstance(session_id, str) or not isinstance(update, dict):
             return
         dispatcher = self._update_dispatchers.get(session_id)
-        if dispatcher is None:
+        if dispatcher is None or dispatcher.done:
             dispatcher = _SessionUpdateDispatcher(self, session_id)
             self._update_dispatchers[session_id] = dispatcher
         dispatcher.enqueue(update)
+
+    def _drop_update_dispatcher(
+        self,
+        session_id: str,
+        dispatcher: _SessionUpdateDispatcher,
+    ) -> None:
+        if self._update_dispatchers.get(session_id) is dispatcher:
+            self._update_dispatchers.pop(session_id, None)
 
     async def _deliver_update(
         self,
@@ -636,13 +668,16 @@ class ACPClient:
                 if inspect.isawaitable(result):
                     await result
             except asyncio.CancelledError:
-                raise
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                logger.debug("ACP update handler was cancelled")
             except Exception:
                 logger.exception("ACP update handler failed")
 
     async def _wait_session_updates(self, session_id: str) -> None:
         dispatcher = self._update_dispatchers.get(session_id)
-        if dispatcher is None:
+        if dispatcher is None or dispatcher.done:
             return
         await dispatcher.barrier()
 

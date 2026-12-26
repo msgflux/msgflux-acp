@@ -910,6 +910,92 @@ async def test_threaded_reader_enforces_line_size_and_reports_eof():
 
 
 @pytest.mark.asyncio
+async def test_cancelled_update_callback_does_not_wedge_session(tmp_path):
+    def factory(_thread):
+        return AgentSession(
+            _agent(side_effect=[_response("first"), _response("second")])
+        )
+
+    cancelled_callbacks = []
+
+    async def cancelling_update(_session_id, update):
+        if update.get("sessionUpdate") == "agent_message_chunk":
+            cancelled_callbacks.append(update)
+            raise asyncio.CancelledError
+
+    async with _harness(factory) as (_service, client, _server, _conn):
+        await client.initialize()
+        session = await client.new_session(tmp_path)
+        first = await asyncio.wait_for(
+            client.prompt(
+                session.session_id,
+                "one",
+                on_update=cancelling_update,
+            ),
+            timeout=2,
+        )
+        assert first.stop_reason == "end_turn"
+        assert cancelled_callbacks
+        received: list[str] = []
+
+        async def collect(_session_id, update):
+            if update.get("sessionUpdate") == "agent_message_chunk":
+                content = update.get("content") or {}
+                if content.get("type") == "text":
+                    received.append(content["text"])
+
+        second = await asyncio.wait_for(
+            client.prompt(
+                session.session_id,
+                "two",
+                on_update=collect,
+            ),
+            timeout=2,
+        )
+        assert second.stop_reason == "end_turn"
+        assert "".join(received) == "second"
+
+
+@pytest.mark.asyncio
+async def test_update_dispatcher_failure_rejects_barriers_and_recovers(tmp_path):
+    def factory(_thread):
+        return AgentSession(
+            _agent(side_effect=[_response("first"), _response("second")])
+        )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_update(_session_id, _update):
+        started.set()
+        await release.wait()
+
+    async with _harness(factory) as (_service, client, _server, _conn):
+        await client.initialize()
+        session = await client.new_session(tmp_path)
+        prompt_task = asyncio.create_task(
+            client.prompt(session.session_id, "one", on_update=blocking_update)
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        dispatcher = client._update_dispatchers[session.session_id]
+
+        async def wait_barrier():
+            while not dispatcher._barriers:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(wait_barrier(), timeout=2)
+        dispatcher._task.cancel()
+        with pytest.raises(ACPTransportError):
+            await asyncio.wait_for(prompt_task, timeout=2)
+        release.set()
+        second = await asyncio.wait_for(
+            client.prompt(session.session_id, "two"),
+            timeout=2,
+        )
+        assert second.stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
 async def test_update_callback_can_issue_acp_calls_during_turn(tmp_path):
     def factory(_thread):
         return AgentSession(_agent("callback reply"))
