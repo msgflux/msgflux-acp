@@ -56,11 +56,18 @@ class _SessionUpdateDispatcher:
         self._session_id = session_id
         self._queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         self._barriers: set[asyncio.Future[None]] = set()
+        self._failure: BaseException | None = None
         self._task = asyncio.create_task(self._run())
 
     @property
     def done(self) -> bool:
         return self._task.done()
+
+    @property
+    def failure(self) -> BaseException:
+        return self._failure or ACPTransportError(
+            "ACP session update dispatcher stopped"
+        )
 
     def enqueue(self, update: dict[str, Any]) -> None:
         self._queue.put_nowait(("update", update))
@@ -74,9 +81,7 @@ class _SessionUpdateDispatcher:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
         if self._task.done():
-            future.set_exception(
-                ACPTransportError("ACP session update dispatcher stopped")
-            )
+            future.set_exception(self.failure)
             return future
         self._barriers.add(future)
         future.add_done_callback(self._barrier_done)
@@ -90,6 +95,7 @@ class _SessionUpdateDispatcher:
         self._barriers.clear()
 
     async def _run(self) -> None:
+        failure: BaseException | None = None
         try:
             while True:
                 item = await self._queue.get()
@@ -101,11 +107,24 @@ class _SessionUpdateDispatcher:
                         value.set_result(None)
                     continue
                 await self._client._deliver_update(self._session_id, value)
-        finally:
-            self._fail_barriers(
-                ACPTransportError("ACP session update dispatcher stopped")
+        except asyncio.CancelledError:
+            failure = ACPTransportError("ACP session update dispatcher stopped")
+            raise
+        except Exception as error:
+            failure = ACPTransportError(
+                f"ACP session update dispatcher failed: {error}"
             )
-            self._client._drop_update_dispatcher(self._session_id, self)
+            logger.exception("ACP session update dispatcher failed")
+        finally:
+            if failure is None:
+                failure = ACPTransportError("ACP session update dispatcher stopped")
+            self._failure = failure
+            self._fail_barriers(failure)
+            self._client._dispatcher_stopped(
+                self._session_id,
+                self,
+                failure,
+            )
 
     async def aclose(self, error: BaseException) -> None:
         self._fail_barriers(error)
@@ -175,6 +194,7 @@ class ACPClient:
         self._prompt_cancel_events: dict[str, asyncio.Event] = {}
         self._turn_permission_handlers: dict[str, PermissionHandler] = {}
         self._update_dispatchers: dict[str, _SessionUpdateDispatcher] = {}
+        self._update_failures: dict[str, BaseException] = {}
 
     @classmethod
     async def connect(
@@ -401,6 +421,7 @@ class ACPClient:
             )
         cancel_event = asyncio.Event()
         self._prompt_cancel_events[session_id] = cancel_event
+        self._update_failures.pop(session_id, None)
         if permission_handler is not None:
             self._turn_permission_handlers[session_id] = permission_handler
         handlers: list[UpdateHandler] | None = None
@@ -433,6 +454,7 @@ class ACPClient:
         finally:
             if self._prompt_cancel_events.get(session_id) is cancel_event:
                 self._prompt_cancel_events.pop(session_id, None)
+            self._update_failures.pop(session_id, None)
             if (
                 permission_handler is not None
                 and self._turn_permission_handlers.get(session_id) is permission_handler
@@ -470,6 +492,7 @@ class ACPClient:
         self._update_dispatchers.clear()
         for dispatcher in dispatchers:
             await dispatcher.aclose(ACPTransportError("ACP client closed"))
+        self._update_failures.clear()
         self._turn_permission_handlers.clear()
         self._update_handlers.clear()
         connection = self._connection
@@ -645,13 +668,15 @@ class ACPClient:
             self._update_dispatchers[session_id] = dispatcher
         dispatcher.enqueue(update)
 
-    def _drop_update_dispatcher(
+    def _dispatcher_stopped(
         self,
         session_id: str,
         dispatcher: _SessionUpdateDispatcher,
+        failure: BaseException,
     ) -> None:
         if self._update_dispatchers.get(session_id) is dispatcher:
             self._update_dispatchers.pop(session_id, None)
+        self._update_failures.setdefault(session_id, failure)
 
     async def _deliver_update(
         self,
@@ -676,9 +701,14 @@ class ACPClient:
                 logger.exception("ACP update handler failed")
 
     async def _wait_session_updates(self, session_id: str) -> None:
+        failure = self._update_failures.pop(session_id, None)
+        if failure is not None:
+            raise failure
         dispatcher = self._update_dispatchers.get(session_id)
-        if dispatcher is None or dispatcher.done:
+        if dispatcher is None:
             return
+        if dispatcher.done:
+            raise dispatcher.failure
         await dispatcher.barrier()
 
 

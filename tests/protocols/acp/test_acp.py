@@ -957,6 +957,39 @@ async def test_cancelled_update_callback_does_not_wedge_session(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_dispatcher_failure_before_barrier_is_reported_and_recovers(tmp_path):
+    def factory(_thread):
+        return AgentSession(
+            _agent(side_effect=[_response("first"), _response("second")])
+        )
+
+    async def kill_dispatcher(_session_id, update):
+        if update.get("sessionUpdate") == "agent_message_chunk":
+            task = asyncio.current_task()
+            if task is not None:
+                task.cancel()
+            await asyncio.sleep(0)
+
+    async with _harness(factory) as (_service, client, _server, _conn):
+        await client.initialize()
+        session = await client.new_session(tmp_path)
+        with pytest.raises(ACPTransportError):
+            await asyncio.wait_for(
+                client.prompt(
+                    session.session_id,
+                    "one",
+                    on_update=kill_dispatcher,
+                ),
+                timeout=2,
+            )
+        second = await asyncio.wait_for(
+            client.prompt(session.session_id, "two"),
+            timeout=2,
+        )
+        assert second.stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
 async def test_update_dispatcher_failure_rejects_barriers_and_recovers(tmp_path):
     def factory(_thread):
         return AgentSession(
